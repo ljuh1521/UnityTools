@@ -79,7 +79,42 @@ namespace UnityTools.Editor
                     if (TextOf(go) is { } t && System.Enum.TryParse(v, out TMPro.TextAlignmentOptions a))
                         t.alignment = a;
                 }),
+
+            // 번역 키와 언어별 그림은 인스펙터에서 고르는 값이다.
+            ["text.locKey"] = (go => go.GetComponent<UnityTools.UI.TextUI>() is { } t ? t.Key ?? "" : null,
+                (go, v) =>
+                {
+                    if (go.GetComponent<UnityTools.UI.TextUI>() is not { } t) return;
+                    var so = new SerializedObject(t);
+                    so.FindProperty("key").stringValue = v;
+                    so.ApplyModifiedPropertiesWithoutUndo();
+                }),
+            ["image.languageSprites"] = (go => go.GetComponent<UnityTools.UI.ImageUI>() is { } i ? LanguageSprites(i) : null,
+                (go, v) => { if (go.GetComponent<UnityTools.UI.ImageUI>() is { } i) SetLanguageSprites(i, v); }),
         };
+
+        // 「ja=경로:이름|en=경로:이름」
+        private static string LanguageSprites(UnityTools.UI.ImageUI image)
+        {
+            var parts = new List<string>();
+            foreach (var entry in image.languageSprites)
+                if (entry != null) parts.Add($"{entry.language}={SpriteKey(entry.asset)}");
+            return string.Join("|", parts);
+        }
+
+        private static void SetLanguageSprites(UnityTools.UI.ImageUI image, string value)
+        {
+            image.languageSprites.Clear();
+            if (string.IsNullOrEmpty(value)) return;
+
+            foreach (string part in value.Split('|'))
+            {
+                int split = part.IndexOf('=');
+                if (split < 0) continue;
+                image.languageSprites.Add(new UnityTools.Localization.LocSprite
+                    { language = part[..split], asset = ToSprite(part[(split + 1)..]) });
+            }
+        }
 
         /// <summary>이번에 생성기가 만든 값을 훑는다. 프리팹을 저장하기 전에 부른다.</summary>
         public static Dictionary<string, string> Capture(GameObject root)
@@ -125,8 +160,10 @@ namespace UnityTools.Editor
 
                 foreach (var pair in current)
                 {
-                    // 지금 값이 지난 생성값과 같으면 아무도 안 건드린 것이다.
-                    if (!baseline.TryGetValue(pair.Key, out string before) || before == pair.Value) continue;
+                    // 지금 값이 지난 생성값과 같으면 아무도 안 건드린 것이다. 기준선에 아예 없으면 새로 지키기 시작한
+                    // 속성(번역 키 등)이라 누가 정했는지 모른다 — 지우는 쪽보다 지키는 쪽을 고른다.
+                    bool known = baseline.TryGetValue(pair.Key, out string before);
+                    if (known && before == pair.Value) continue;
 
                     int split = pair.Key.LastIndexOf('|');
                     string path = pair.Key.Substring(0, split);
@@ -139,7 +176,7 @@ namespace UnityTools.Editor
                     if (generated.TryGetValue(pair.Key, out string now) && now == pair.Value) continue;
 
                     accessor.Set(target, pair.Value);
-                    kept.Add($"{pair.Key} = {pair.Value}");
+                    kept.Add($"{pair.Key} = {pair.Value}" + (known ? "" : " (기준선에 없던 속성)"));
                 }
 
                 int added = RestoreAddedObjects(contents.transform, built.transform, generated);

@@ -1,5 +1,6 @@
 using TMPro;
 using UnityEngine;
+using UnityTools.Localization;
 
 namespace UnityTools.UI
 {
@@ -8,11 +9,55 @@ namespace UnityTools.UI
         [Space(10)]
         [SerializeField] private TextMeshProUGUI text;
 
+        [Tooltip("번역 키. 넣으면 실행 중에 지금 언어의 글로 바뀌고, 언어를 바꾸면 다시 그린다.")]
+        [SerializeField, LocKey] private string key;
+
+        private object[] _args;
+
+        /// <summary>글을 직접 넣으면 번역 키를 놓는다 — 언어를 바꿔도 넣은 글이 그대로 남는다.</summary>
         public string Text
         {
             get => text.text;
-            set => text.text = value;
-        }      
+            set
+            {
+                key = null;
+                _args = null;
+                text.text = value;
+            }
+        }
+
+        public string Key => key;
+
+        /// <summary>번역 키를 바꿔 끼운다. 숫자 자리(<c>{0}</c>)에 넣을 값도 같이 주면 언어를 바꿔도 유지된다.</summary>
+        public void SetKey(string newKey, params object[] args)
+        {
+            key = newKey;
+            _args = args;
+            ApplyKey();
+        }
+
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+
+            if (!Application.isPlaying) return;
+
+            Loc.Changed += ApplyKey;
+            ApplyKey();
+        }
+
+        protected override void OnDisable()
+        {
+            base.OnDisable();
+            Loc.Changed -= ApplyKey;
+        }
+
+        private void ApplyKey()
+        {
+            if (string.IsNullOrEmpty(key) || text == null) return;
+
+            text.text = Loc.Get(key, _args);
+        }
         public Color Color
         {
             get => text.color;

@@ -1,5 +1,7 @@
+using System.Collections.Generic;
 using UnityEngine;
 using UnityEngine.UI;
+using UnityTools.Localization;
 
 namespace UnityTools.UI
 {
@@ -43,10 +45,48 @@ namespace UnityTools.UI
         // 다른 그림에 두 색을 채워 넣어도 부르는 쪽이 없으면 인스펙터 버튼으로만 바뀐다.
         public bool HasColorStates => activeColor.a > 0f && inactiveColor.a > 0f;
 
+        [Header("Language")]
+        [Tooltip("언어마다 바꿔 보일 그림. 목록에 없는 언어는 원래 그림을 쓴다.")]
+        public List<LocSprite> languageSprites = new();
+
+        // 복제(Instantiate)에도 따라가게 저장한다 — 바꾼 뒤에 복제하면 원래 그림을 잃는다.
+        [SerializeField, HideInInspector] private Sprite originalSprite;
+        [SerializeField, HideInInspector] private bool originalCaptured;
+
+        /// <summary>언어별 그림을 쓰는 그림이면, 여기 넣은 그림은 다음 언어 바꿈 때 그 언어 그림으로 덮인다.</summary>
         public Sprite Sprite
         {
             get => image.sprite;
             set => image.sprite = value;
+        }
+
+        protected override void OnEnable()
+        {
+            base.OnEnable();
+
+            if (!Application.isPlaying || image == null || languageSprites == null || languageSprites.Count == 0) return;
+
+            if (!originalCaptured)
+            {
+                originalSprite = image.sprite;
+                originalCaptured = true;
+            }
+
+            Loc.Changed += ApplyLanguage;
+            ApplyLanguage();
+        }
+
+        protected override void OnDisable()
+        {
+            base.OnDisable();
+            Loc.Changed -= ApplyLanguage;
+        }
+
+        private void ApplyLanguage()
+        {
+            if (image == null || languageSprites == null || languageSprites.Count == 0) return;
+
+            image.sprite = LocAsset<Sprite>.Pick(languageSprites, Loc.Current, originalSprite);
         }
         public Color Color
         {

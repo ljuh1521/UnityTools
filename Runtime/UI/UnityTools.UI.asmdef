@@ -18,6 +18,11 @@
             "name": "com.unity.ugui",
             "expression": "",
             "define": "UGUI_PRESENT"
+        },
+        {
+            "name": "com.unity.modules.audio",
+            "expression": "",
+            "define": "AUDIO_PRESENT"
         }
     ],
     "noEngineReferences": false
