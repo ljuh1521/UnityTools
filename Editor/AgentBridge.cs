@@ -30,10 +30,13 @@ namespace UnityTools.Editor
     /// 주고받는 파일(전부 git 무시 폴더):
     ///   Logs/Agent/request.txt   넣을 명령. 한 줄에 하나.
     ///   Logs/Agent/response.txt  실행 결과와 그동안의 콘솔 로그.
+    ///   Logs/Agent/requests/&lt;이름&gt;.txt   여러 세션이 함께 쓸 때 넣는 줄. 먼저 들어온 것부터 하나씩 돈다.
+    ///   Logs/Agent/responses/&lt;이름&gt;.txt  배치 이름(id 줄, 없으면 파일 이름)별 응답. 하루 지나면 지운다.
     ///   Logs/Agent/status.txt    살아 있는지 알리는 시각(켜져 있을 때만 갱신).
     ///                            메뉴로 끄면 "off 시각"으로 바뀐다 — 시각이 멈춘 게 꺼서인지
     ///                            에디터가 막혀서인지 밖에서 가를 수 있게. 켜면 바로 시각으로 덮인다.
-    ///                            둘째 줄부터 에디터 상태(play·play-by·compiling·importing·batch·열린 씬·프리팹).
+    ///                            둘째 줄부터 에디터 상태(play·play-by·compiling·importing·batch·열린 씬·프리팹·
+    ///                            기다리는 배치 수·플레이를 켠 세션).
     ///   Logs/Agent/blocked.txt   에디터가 멈춘 동안 그 순간 떠 있는 창(<see cref="StallWatch"/>).
     ///
     /// 명령:
@@ -51,6 +54,7 @@ namespace UnityTools.Editor
     ///   shot &lt;이름&gt;          지금 게임 화면을 Logs/PlayCapture에 저장(플레이 모드 전용)
     ///   keep-scenes          이 배치가 바꾼 열린 씬 배치를 그대로 둔다. 없으면 끝날 때 받았을 때대로 되돌린다
     ///                        (<see cref="RestoreScenes"/>).
+    ///   tap · drag · ui      플레이 화면 누르기·끌기·UI 목록(uGUI 가 있을 때, UnityTools.Editor.UI 의 BridgeScreen).
     ///
     /// 프로젝트·선택 패키지가 <see cref="Register"/>로 명령을 더 붙일 수 있다.
     /// </summary>
@@ -101,6 +105,17 @@ namespace UnityTools.Editor
         private const string RequestFile = Root + "/request.txt";
         private const string ResponseFile = Root + "/response.txt";
         private const string StatusFile = Root + "/status.txt";
+
+        // 여러 세션이 한 에디터에 배치를 넣는 줄. 세션마다 제 이름의 파일을 넣고 제 이름의 응답을 읽는다 —
+        // request.txt 하나를 같이 쓰면 앞 배치를 덮고, response.txt 하나를 같이 읽으면 남의 끝을 자기 것으로 읽는다.
+        private const string QueueDir = Root + "/requests";
+        private const string AnswerDir = Root + "/responses";
+
+        // 쓰는 중인 파일을 반쯤 읽지 않게, 이만큼 손대지 않은 파일만 집는다.
+        private const double SettleSeconds = 0.5;
+        private const string FromKey = "UnityTools.AgentBridge.BatchFrom";
+        private const string SessionKey = "UnityTools.AgentBridge.BatchSession";
+        private const string PlaySessionKey = "UnityTools.AgentBridge.PlaySession";
 
         private const string ShotRoot = "Logs/PlayCapture";
 
@@ -186,6 +201,62 @@ namespace UnityTools.Editor
 
             Extra[command] = handler;
         }
+
+        /// <summary>
+        /// 붙인 명령이 여러 프레임에 걸쳐 일할 때(누르고 떼기·끌기) 다음 명령을 그만큼 미룬다. 핸들러는 이걸 부르고
+        /// true 를 돌려준다. 이미 더 긴 기다림이 걸려 있으면 그대로 둔다.
+        /// </summary>
+        public static void Hold(double seconds)
+        {
+            WaitUntil = Math.Max(WaitUntil, EditorApplication.timeSinceStartup + Math.Clamp(seconds, 0, 120));
+        }
+
+        /// <summary>
+        /// 지금 플레이를 이 배치가 건드려도 되는가 — 브릿지 play 로, 같은 세션(<c>session</c> 줄)이 켠 플레이일 때만.
+        /// 플레이 중이 아니면 true. 화면을 누르는 명령처럼 남의 플레이를 흔드는 명령이 먼저 묻는다.
+        /// </summary>
+        public static bool PlayIsMine(out string why)
+        {
+            why = null;
+            if (!EditorApplication.isPlaying) return true;
+
+            if (!PlayOwned)
+            {
+                why = "플레이 중입니다(브릿지 play 로 켠 게 아님)";
+                return false;
+            }
+
+            if (PlaySession == BatchSession) return true;
+
+            why = $"다른 세션({(PlaySession.Length == 0 ? "이름 없음" : PlaySession)})이 켠 플레이입니다";
+            return false;
+        }
+
+        /// <summary><see cref="PlayIsMine"/> 가 false 일 때 배치를 거둔다. 붙인 명령이 부른다.</summary>
+        public static void RefuseBatch(StringBuilder report, string why) => Refuse(report, why);
+
+        /// <summary>배치의 <c>session &lt;이름&gt;</c> 줄. 여러 세션이 한 에디터를 쓸 때 플레이를 누가 켰는지 가린다.</summary>
+        private static string BatchSession
+        {
+            get => SessionState.GetString(SessionKey, string.Empty);
+            set => SessionState.SetString(SessionKey, value ?? string.Empty);
+        }
+
+        /// <summary>브릿지 play 를 넣은 배치의 세션. <see cref="PlayOwned"/> 와 같이 켜지고 같이 꺼진다.</summary>
+        private static string PlaySession
+        {
+            get => SessionState.GetString(PlaySessionKey, string.Empty);
+            set => SessionState.SetString(PlaySessionKey, value ?? string.Empty);
+        }
+
+        // 선택 의존 어셈블리가 붙이는 명령. 그 의존이 없는 프로젝트에서 「모르는 명령」으로만 나오면 오타와 못 가른다.
+        private static readonly Dictionary<string, string> OptionalCommands = new()
+        {
+            ["tap"] = "uGUI(com.unity.ugui)",
+            ["drag"] = "uGUI(com.unity.ugui)",
+            ["ui"] = "uGUI(com.unity.ugui)",
+            ["spine"] = "spine-unity",
+        };
 
         // 프로젝트 폴더로 구분한다. 같은 컴퓨터의 다른 프로젝트·복제본(ParrelSync 등)과 안 섞인다.
         private static string ProjectEnabledKey =>
@@ -374,6 +445,9 @@ namespace UnityTools.Editor
         {
             Enabled = !Enabled;
             Pending = string.Empty;
+            // 버린 배치의 이름이 남으면 나중에 난 컴파일 오류가 그 이름으로 「완료」를 써서, 기다리던 쪽이 끝난 줄 안다.
+            BatchId = string.Empty;
+            BatchSession = string.Empty;
             _repeatLine = null;
             PlayOwned = false;
             PlayRequested = false;
@@ -456,13 +530,30 @@ namespace UnityTools.Editor
 
             if (!continued)
             {
-                if (!File.Exists(RequestFile)) return;
+                string file;
 
-                commands = File.ReadAllText(RequestFile);
-                File.Delete(RequestFile);
+                // 고른 사이에 파일이 사라지거나(남이 지움) 잠겨 있으면 이번엔 넘기고 다음 차례에 다시 고른다.
+                try
+                {
+                    file = NextRequest();
+                    if (file == null) return;
 
-                BatchId = ExtractId(commands);
+                    commands = File.ReadAllText(file);
+                    File.Delete(file);
+                }
+                catch (IOException) { return; }
+                catch (UnauthorizedAccessException) { return; }
+
+                // 줄에 넣은 파일은 id 줄이 없어도 파일 이름으로 부른다 — 응답 파일 이름이 그것이다.
+                string id = ExtractId(commands);
+                if (id.Length == 0 && file != RequestFile)
+                    id = Path.GetFileNameWithoutExtension(file).Replace("[", string.Empty).Replace("]", string.Empty);
+
+                BatchId = id;
+                BatchSession = ExtractLine(commands, "session ");
+                BatchFrom = file == RequestFile ? "request.txt" : "requests/" + Path.GetFileName(file);
                 PlayRequested = false;
+                DropOldAnswers();
 
                 ScenesAtStart = SceneLayout();
                 ScenesMovedTo = string.Empty;
@@ -497,7 +588,13 @@ namespace UnityTools.Editor
             report.AppendLine((append ? "# 이어서" : "# 실행") + Label() + " " + Stamp());
 
             if (append) ReportCompile(report);
-            else WarnIfStale(report);
+            else
+            {
+                int waiting = QueueCount();
+                report.AppendLine($"   받은 곳: {BatchFrom}" + (waiting > 0 ? $" · 뒤에 기다리는 배치 {waiting}개"
+                    : waiting < 0 ? " · 기다리는 배치 수는 못 셌습니다" : ""));
+                WarnIfStale(report);
+            }
 
             // 앞 구간이 play 로 끝났으면 실제로 들어갔었는지 본다. 못 들어가도(컴파일 오류 등) 유니티가
             // 상태 변화 이벤트를 먼저 쏘기도 해서, 주인 표시가 지워진 것만으로는 못 가린다(SDK Host 실측).
@@ -536,7 +633,7 @@ namespace UnityTools.Editor
 
                         // 이어달리기 중이면 앞 구간은 이미 돌았다 — "다시 보내라"를 통째로 따르면 그게 두 번 돈다.
                         var skipped = lines.Skip(i + 1).Select(l => l.Trim())
-                            .Where(l => l.Length > 0 && !l.StartsWith("#") && !l.StartsWith("id ")).ToArray();
+                            .Where(l => l.Length > 0 && !l.StartsWith("#") && !l.StartsWith("id ") && !l.StartsWith("session ")).ToArray();
 
                         if (skipped.Length > 0) report.AppendLine("!! 건너뜀: " + string.Join(" / ", skipped));
                         break;
@@ -828,6 +925,10 @@ namespace UnityTools.Editor
                     KeepScenes = true;
                     return false;
 
+                case "session":
+                    // 배치를 읽을 때 이미 뽑아 뒀다.
+                    return false;
+
                 case "menu":
                     if (!EditorApplication.ExecuteMenuItem(argument))
                         report.AppendLine($"!! 메뉴를 찾지 못했습니다: {argument}");
@@ -841,8 +942,7 @@ namespace UnityTools.Editor
                     if (EditorApplication.isPlaying)
                     {
                         // 남이 하던 플레이에 올라타면 이 배치의 명령이 그 안에서 돌고, 끝의 stop 이 그걸 끊는다.
-                        if (!PlayOwned)
-                            Refuse(report, "이미 플레이 중입니다(브릿지 play 로 켠 게 아님)");
+                        if (!PlayIsMine(out string why)) Refuse(report, "이미 " + why);
 
                         return false;
                     }
@@ -854,7 +954,7 @@ namespace UnityTools.Editor
 
                         if (start == null)
                         {
-                            Refuse(report, "씬을 찾지 못했습니다: " + argument);
+                            Refuse(report, "씬을 찾지 못했습니다: " + argument, false);
                             return false;
                         }
 
@@ -869,6 +969,7 @@ namespace UnityTools.Editor
                     }
 
                     PlayOwned = true;
+                    PlaySession = BatchSession;
                     PlayEntered = false;
                     PlayRequested = true;
                     EditorApplication.isPlaying = true;
@@ -876,6 +977,14 @@ namespace UnityTools.Editor
 
                 case "stop":
                     if (!EditorApplication.isPlaying) return false;
+
+                    // 사람 플레이는 적힌 대로 끈다(묻고 넣는 것은 넣는 쪽 몫). 다른 세션 플레이는 그 세션이 끈다.
+                    if (PlayOwned && PlaySession != BatchSession)
+                    {
+                        PlayIsMine(out string why);
+                        Refuse(report, why);
+                        return false;
+                    }
 
                     EditorApplication.isPlaying = false;
                     return true;
@@ -898,7 +1007,9 @@ namespace UnityTools.Editor
                 default:
                     if (Extra.TryGetValue(command, out var handler)) return handler(argument, report);
 
-                    report.AppendLine($"!! 모르는 명령: {command}");
+                    report.AppendLine(OptionalCommands.TryGetValue(command, out string needs)
+                        ? $"!! {command} 는 {needs} 가 있는 프로젝트에서만 됩니다."
+                        : $"!! 모르는 명령: {command}");
                     return false;
             }
         }
@@ -909,9 +1020,9 @@ namespace UnityTools.Editor
         /// </summary>
         private static bool StopOwnPlay(string line, StringBuilder report)
         {
-            if (!PlayOwned)
+            if (!PlayIsMine(out string why))
             {
-                Refuse(report, "플레이 중입니다(브릿지 play 로 켠 게 아님)");
+                Refuse(report, why);
                 return false;
             }
 
@@ -928,11 +1039,14 @@ namespace UnityTools.Editor
         /// 배치를 여기서 멈추고 남은 명령을 버린다. 끝은 여느 배치처럼 <c># 완료</c>로 닫는다 — 기다리는
         /// 쪽은 그걸 보고 멈추고, 실행 여부는 <c>!! 실행 안 함</c> 줄로 가린다.
         /// </summary>
-        private static void Refuse(StringBuilder report, string reason)
+        private static void Refuse(StringBuilder report, string reason, bool aboutPlay = true)
         {
             // 읽는 쪽은 에이전트다 — "멈춰도 되면"으로 쓰면 스스로 괜찮다고 정하고 stop 을 붙여 다시 보낸다.
-            report.AppendLine($"!! 실행 안 함 — {reason}. 사람이 하던 플레이일 수 있어 멈추지 않았습니다. " +
-                              "사용자에게 물어 허락받은 뒤에만 배치 맨 앞에 stop 을 넣어 다시 보내세요.");
+            string advice = !aboutPlay ? ""
+                : PlayOwned ? " 그 세션이 stop 할 때까지 기다렸다 다시 보내세요(끊지 않았습니다)."
+                : " 사람이 하던 플레이일 수 있어 멈추지 않았습니다. 사용자에게 물어 허락받은 뒤에만 배치 맨 앞에 stop 을 넣어 다시 보내세요.";
+
+            report.AppendLine($"!! 실행 안 함 — {reason}.{advice}");
 
             _refused = true;
         }
@@ -951,7 +1065,9 @@ namespace UnityTools.Editor
 
             Directory.CreateDirectory(ShotRoot);
 
-            string file = $"{ShotRoot}/{(string.IsNullOrEmpty(name) ? "shot" : name)}.png";
+            // 이름에 경로(../)가 섞여도 PlayCapture 밖의 그림을 지우지 않게 이름만 쓴다.
+            string safe = Path.GetFileName(name ?? "");
+            string file = $"{ShotRoot}/{(string.IsNullOrEmpty(safe) ? "shot" : safe)}.png";
 
             if (File.Exists(file)) File.Delete(file);
 
@@ -1215,6 +1331,7 @@ namespace UnityTools.Editor
             // 오류 블록이 '# 완료' 뒤에 붙으면 읽는 쪽은 배치가 안 끝난 것으로 본다. 오류를 고쳐도
             // 응답 파일은 그대로라 스스로 안 풀린다 — 2026-09-17에 그래서 브릿지가 한 번 잠겼고
             // 사용자가 로그를 지워야 했다. 이어서 돌 명령이 없으면 여기서 다시 닫는다.
+            string id = BatchId;
             if (string.IsNullOrEmpty(Pending))
             {
                 block.Append(Tail("완료"));
@@ -1222,8 +1339,109 @@ namespace UnityTools.Editor
                 BatchActive = false;
             }
 
-            Directory.CreateDirectory(Root);
-            File.AppendAllText(ResponseFile, block.ToString(), Encoding.UTF8);
+            WriteResponse(block.ToString(), true, id);
+        }
+
+        /// <summary>
+        /// 응답을 쓴다. 배치 이름이 있으면 <c>responses/&lt;이름&gt;.txt</c> 에도 같은 것을 쓴다 — 다른 세션의 배치가
+        /// 뒤이어 돌아 response.txt 를 덮어도 제 것은 남는다.
+        /// </summary>
+        private static void WriteResponse(string text, bool append, string id)
+        {
+            // 둘 중 하나가 막혀도(백신이 잠깐 잡는 등) 다른 쪽은 쓴다 — 줄 선 세션은 제 이름 쪽만 본다.
+            string failed = null;
+
+            if (!string.IsNullOrEmpty(id))
+                failed = Write($"{AnswerDir}/{SafeName(id)}.txt", text, append);
+
+            string main = Write(ResponseFile, text, append);
+            if (main != null) Debug.LogWarning("[에이전트 브릿지] " + main);
+            if (failed != null) Write(ResponseFile, "!! " + failed + Environment.NewLine, true);
+        }
+
+        private static string Write(string path, string text, bool append)
+        {
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+                if (append) File.AppendAllText(path, text, Encoding.UTF8);
+                else File.WriteAllText(path, text, Encoding.UTF8);
+                return null;
+            }
+            catch (Exception e)
+            {
+                return $"{path} 에 쓰지 못했습니다({e.GetType().Name}).";
+            }
+        }
+
+        private static string SafeName(string id)
+        {
+            var name = new StringBuilder();
+            foreach (char c in id) name.Append(char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_');
+            return name.ToString();
+        }
+
+        /// <summary>다음에 돌 배치 파일. request.txt 와 줄(requests/)을 통틀어 먼저 들어온 것부터 집는다.</summary>
+        private static string NextRequest()
+        {
+            string pick = File.Exists(RequestFile) ? RequestFile : null;
+            DateTime oldest = pick != null ? File.GetLastWriteTime(pick) : DateTime.MaxValue;
+
+            if (!Directory.Exists(QueueDir)) return pick;
+
+            var now = DateTime.Now;
+            bool settled = true;
+
+            foreach (string file in Directory.GetFiles(QueueDir, "*.txt"))
+            {
+                DateTime written = File.GetLastWriteTime(file);
+                if (written >= oldest) continue;
+
+                oldest = written;
+                pick = file.Replace('\\', '/');
+                settled = (now - written).TotalSeconds >= SettleSeconds;
+            }
+
+            // 가장 먼저 온 것이 아직 쓰이는 중이면 기다린다 — 그사이 뒤에 온 것을 먼저 돌리면 순서가 뒤집힌다.
+            return settled ? pick : null;
+        }
+
+        /// <summary>기다리는 배치 수. 세다가 폴더가 사라지는 등으로 실패하면 -1(모름).</summary>
+        private static int QueueCount()
+        {
+            try
+            {
+                int count = File.Exists(RequestFile) ? 1 : 0;
+                if (Directory.Exists(QueueDir)) count += Directory.GetFiles(QueueDir, "*.txt").Length;
+                return count;
+            }
+            catch (Exception)
+            {
+                return -1;
+            }
+        }
+
+        // 하루 지난 응답은 읽을 사람이 없다. 지우다 실패해도 배치는 돈다.
+        private static void DropOldAnswers()
+        {
+            try
+            {
+                if (!Directory.Exists(AnswerDir)) return;
+
+                foreach (string file in Directory.GetFiles(AnswerDir, "*.txt"))
+                    if ((DateTime.Now - File.GetLastWriteTime(file)).TotalHours > 24) File.Delete(file);
+            }
+            catch (Exception)
+            {
+                // 낡은 응답이 남을 뿐이다.
+            }
+        }
+
+        /// <summary>이번 배치를 어디서 받았나(request.txt 또는 requests/파일). 응답 첫머리에 적는다.</summary>
+        private static string BatchFrom
+        {
+            get => SessionState.GetString(FromKey, "request.txt");
+            set => SessionState.SetString(FromKey, value ?? "request.txt");
         }
 
         /// <summary>
@@ -1274,10 +1492,9 @@ namespace UnityTools.Editor
             report.AppendLine();
             report.Append(Tail(tail));
 
-            Directory.CreateDirectory(Root);
-
-            if (append) File.AppendAllText(ResponseFile, report.ToString(), Encoding.UTF8);
-            else File.WriteAllText(ResponseFile, report.ToString(), Encoding.UTF8);
+            // 쓰다 던져도 아래 정리는 한다 — 안 하면 status 가 「running」으로 남고 콘솔이 계속 쌓인다.
+            try { WriteResponse(report.ToString(), append, BatchId); }
+            catch (Exception e) { Debug.LogException(e); }
 
             // 배치가 끝났으면 이름을 놓는다. 들고 있으면 나중에 배치 밖에서 난 컴파일 오류가
             // 그 이름을 달고 완료 줄을 쓰고, 같은 이름을 다시 쓰는 쪽이 그 낡은 줄을 자기 것으로
@@ -1316,7 +1533,10 @@ namespace UnityTools.Editor
                         "\ncompiling: " + (EditorApplication.isCompiling ? "yes" : "no") +
                         "\nimporting: " + (EditorApplication.isUpdating ? "yes" : "no") +
                         "\nbatch: " + (!BatchActive ? "idle" : ("running " + BatchId).TrimEnd()) +
-                        EditorAssets(play);
+                        EditorAssets(play) +
+                        // 맨 끝에 둔다 — 위 줄들은 전역 훅이 이름과 순서로 읽는다.
+                        "\nqueue: " + (QueueCount() is var waiting && waiting >= 0 ? waiting.ToString() : "?") +
+                        "\nplay-session: " + (play != "edit" && PlayOwned && PlaySession.Length > 0 ? PlaySession : "-");
             }
 
             File.WriteAllText(StatusFile, text, Encoding.UTF8);
@@ -1363,16 +1583,19 @@ namespace UnityTools.Editor
         }
 
         /// <summary>넣는 쪽이 <c>id &lt;토큰&gt;</c>으로 이번 배치 이름을 정한다. 없으면 빈 문자열.</summary>
-        private static string ExtractId(string commands)
+        private static string ExtractId(string commands) => ExtractLine(commands, "id ");
+
+        /// <summary>배치에서 <c>머리말 값</c> 줄(id·session)의 값. 없으면 빈 문자열.</summary>
+        private static string ExtractLine(string commands, string head)
         {
             foreach (string raw in commands.Split('\n'))
             {
                 string line = raw.Trim();
 
-                if (!line.StartsWith("id ")) continue;
+                if (!line.StartsWith(head)) continue;
 
                 // 대괄호가 섞이면 읽는 쪽이 줄을 가려낼 때 깨진다.
-                return line.Substring(3).Trim().Replace("[", string.Empty).Replace("]", string.Empty);
+                return line.Substring(head.Length).Trim().Replace("[", string.Empty).Replace("]", string.Empty);
             }
 
             return string.Empty;
