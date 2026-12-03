@@ -93,6 +93,13 @@ namespace UnityTools.Editor
         private const string KeepScenesKey = "UnityTools.AgentBridge.KeepScenes";
         private const string PlayStartSetKey = "UnityTools.AgentBridge.PlayStartSet";
         private const string PlayStartBeforeKey = "UnityTools.AgentBridge.PlayStartBefore";
+        private const string PlayCutKey = "UnityTools.AgentBridge.PlayCutByCompile";
+
+        // 플레이 중 스크립트가 바뀌면 유니티 설정(「플레이 중 스크립트 변경」)에 따라 컴파일이 플레이가 끝날 때까지
+        // 밀린다. 그동안 isCompiling 이 켜진 채라 브릿지가 아무것도 못 해 15분 넘게 멈췄다(2026-12-03 DefenceR).
+        // 설정 값으로 가르지 않고 지켜본다 — 「바로 컴파일하고 계속 플레이」면 이 안에 끝나므로 끊지 않는다.
+        private const double CompileInPlayGrace = 10;
+        private static double _compileInPlaySince;
 
         // 컴파일을 부탁한 뒤 유니티가 실제로 시작하기까지 걸리는 시간을 봐 준다. 이만큼은 "안 걸렸다"고
         // 판정하지 않는다 — 시작 전에 판정하면 멀쩡히 도는 컴파일을 무동작으로 잘못 보고한다.
@@ -451,6 +458,7 @@ namespace UnityTools.Editor
             _repeatLine = null;
             PlayOwned = false;
             PlayRequested = false;
+            PlayCut = false;
 
             // 미뤄 둔 명령을 버리면 그 명령이 켜 둔 컴파일 감시와 콘솔 수집도 같이 버려야 한다.
             ClearWatch();
@@ -510,8 +518,11 @@ namespace UnityTools.Editor
             {
                 if (WatchingCompile) CompileSeen = true;
 
+                StopIfCompileWaitsForPlay();
                 return;
             }
+
+            _compileInPlaySince = 0;
 
             if (EditorApplication.isUpdating) return;
             if (EditorApplication.isPlayingOrWillChangePlaymode != EditorApplication.isPlaying) return;
@@ -581,11 +592,75 @@ namespace UnityTools.Editor
             Run(commands, continued);
         }
 
+        /// <summary>
+        /// 브릿지가 켠 플레이에서 컴파일이 플레이 끝을 기다리고 있으면 플레이를 멈춰 컴파일이 돌게 한다.
+        /// 사람이 켠 플레이는 건드리지 않는다.
+        /// </summary>
+        private static void StopIfCompileWaitsForPlay()
+        {
+            if (!EditorApplication.isPlaying || !EditorApplication.isPlayingOrWillChangePlaymode || !PlayOwned)
+            {
+                _compileInPlaySince = 0;
+                return;
+            }
+
+            double now = EditorApplication.timeSinceStartup;
+
+            if (_compileInPlaySince == 0)
+            {
+                _compileInPlaySince = now;
+                return;
+            }
+
+            if (now - _compileInPlaySince < CompileInPlayGrace) return;
+
+            _compileInPlaySince = 0;
+            PlayCut = true;
+            WaitUntil = 0;
+
+            Debug.Log("[에이전트 브릿지] 스크립트가 바뀌어 컴파일이 플레이 끝을 기다리고 있어, 브릿지가 켠 플레이를 멈춥니다.");
+            EditorApplication.isPlaying = false;
+        }
+
+        /// <summary>컴파일 때문에 브릿지가 플레이를 멈췄다 — 다음 구간 머리에서 알리고 플레이 구간을 건너뛴다.</summary>
+        private static bool PlayCut
+        {
+            get => SessionState.GetBool(PlayCutKey, false);
+            set => SessionState.SetBool(PlayCutKey, value);
+        }
+
+        /// <summary>
+        /// 끊긴 플레이 안에서 돌 예정이던 명령(첫 <c>stop</c> 까지)을 뺀다. stop 이 없으면 남은 것이 모두 플레이
+        /// 안의 명령이었다.
+        /// </summary>
+        private static string SkipCutPlay(string commands, StringBuilder report)
+        {
+            var lines = commands.Split('\n').Select(l => l.Trim()).ToArray();
+            int stop = Array.FindIndex(lines, l => l == "stop" || l.StartsWith("stop "));
+            int end = stop < 0 ? lines.Length : stop + 1;
+
+            var skipped = lines.Take(end)
+                .Where(l => l.Length > 0 && !l.StartsWith("#") && !l.StartsWith("id ") && !l.StartsWith("session ")).ToArray();
+
+            if (skipped.Length > 0) report.AppendLine("!! 컴파일로 플레이가 끊겨 건너뜀: " + string.Join(" / ", skipped));
+
+            return string.Join("\n", lines.Skip(end));
+        }
+
         private static void Run(string commands, bool append)
         {
             var report = new StringBuilder();
 
             report.AppendLine((append ? "# 이어서" : "# 실행") + Label() + " " + Stamp());
+
+            if (PlayCut)
+            {
+                PlayCut = false;
+                report.AppendLine("!! 스크립트가 바뀌어 컴파일이 플레이 끝을 기다리고 있어, 브릿지가 켠 플레이를 멈췄습니다.");
+
+                // 새 배치면 끊긴 플레이와 상관없는 명령이다 — 알리기만 한다.
+                if (append) commands = SkipCutPlay(commands, report);
+            }
 
             if (append) ReportCompile(report);
             else
