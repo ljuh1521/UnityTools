@@ -95,6 +95,21 @@ namespace UnityTools.Editor
         private const string PlayStartBeforeKey = "UnityTools.AgentBridge.PlayStartBefore";
         private const string PlayCutKey = "UnityTools.AgentBridge.PlayCutByCompile";
 
+        // wait-until: 「무엇을」「언제까지」 기다리는지와, 끝났을 때 다음 구간 머리에 붙일 한 줄.
+        private const string UntilKey = "UnityTools.AgentBridge.Until";
+        private const string UntilStartKey = "UnityTools.AgentBridge.UntilStart";
+        private const string UntilDeadlineKey = "UnityTools.AgentBridge.UntilDeadline";
+        private const string UntilHitKey = "UnityTools.AgentBridge.UntilHit";
+        private const string UntilResultKey = "UnityTools.AgentBridge.UntilResult";
+        private const string UntilInPlayKey = "UnityTools.AgentBridge.UntilInPlay";
+        private const string CropKey = "UnityTools.AgentBridge.Crop";
+        private const double UntilDefault = 60;
+        private const double UntilMax = 600;
+
+        // timescale 로 바꾸기 전 값. 플레이가 끝나면 돌려놓는다(빈 값이면 바꾼 적 없음).
+        private const string TimeScaleBeforeKey = "UnityTools.AgentBridge.TimeScaleBefore";
+        private const float TimeScaleMax = 100;
+
         // 플레이 중 스크립트가 바뀌면 유니티 설정(「플레이 중 스크립트 변경」)에 따라 컴파일이 플레이가 끝날 때까지
         // 밀린다. 그동안 isCompiling 이 켜진 채라 브릿지가 아무것도 못 해 15분 넘게 멈췄다(2026-12-03 DefenceR).
         // 설정 값으로 가르지 않고 지켜본다 — 「바로 컴파일하고 계속 플레이」면 이 안에 끝나므로 끊지 않는다.
@@ -190,6 +205,9 @@ namespace UnityTools.Editor
                 // 되는 것처럼 보인다. 플레이가 끝나면 유니티가 그 씬을 되살리므로 들어가기 직전 목록을 적는다.
                 if (state == PlayModeStateChange.ExitingEditMode) SessionState.SetString(EditScenesKey, OpenAssets());
                 if (state == PlayModeStateChange.EnteredEditMode) SessionState.EraseString(EditScenesKey);
+
+                // 아직 플레이 중일 때 되돌린다 — 편집 모드에서 쓰면 프로젝트 설정(TimeManager)에 남는다.
+                if (state == PlayModeStateChange.ExitingPlayMode) RestoreTimeScale();
 
                 if (state == PlayModeStateChange.ExitingPlayMode || state == PlayModeStateChange.EnteredEditMode)
                     PlayOwned = false;
@@ -459,6 +477,9 @@ namespace UnityTools.Editor
             PlayOwned = false;
             PlayRequested = false;
             PlayCut = false;
+            Until = string.Empty;
+            UntilResult = string.Empty;
+            _crop = null;
 
             // 미뤄 둔 명령을 버리면 그 명령이 켜 둔 컴파일 감시와 콘솔 수집도 같이 버려야 한다.
             ClearWatch();
@@ -506,6 +527,9 @@ namespace UnityTools.Editor
             {
                 PlayOwned = false;
                 RestorePlayStart();
+
+                // 플레이가 끝날 때 못 되돌렸으면(이벤트를 놓침) 편집 모드에서 쓰지 않고 기록만 버린다.
+                SessionState.EraseString(TimeScaleBeforeKey);
             }
 
             // 깨어난 것 자체를 먼저 적는다. 아래 관문 뒤에 적으면 컴파일·임포트가 길어질 때
@@ -529,6 +553,7 @@ namespace UnityTools.Editor
 
             // 기다리는 중이면 아직 손대지 않는다.
             if (EditorApplication.timeSinceStartup < WaitUntil) return;
+            if (Until.Length > 0 && !UntilDone()) return;
 
             // 컴파일을 부탁해 놓고 아직 시작도 안 했으면 판정을 미룬다. 여기서 안 기다리면 요청 직후
             // 0.5초 만에 "안 걸렸습니다"가 나가서, 곧 시작될 컴파일을 무동작으로 잘못 보고한다
@@ -574,6 +599,8 @@ namespace UnityTools.Editor
                 // 앞 배치가 예외로 끝났으면 남아 있을 수 있다 — 이 배치에 엉뚱한 명령이 끼어든다.
                 _repeatLine = null;
                 _refused = false;
+                UntilResult = string.Empty;
+                _crop = null;
 
                 // 이제부터 이 배치가 끝날 때까지 콘솔을 받는다. 앞 배치가 남긴 것은 버린다.
                 BatchActive = true;
@@ -622,6 +649,309 @@ namespace UnityTools.Editor
             EditorApplication.isPlaying = false;
         }
 
+        /// <summary>
+        /// 공백으로 낱말을 가른다. 큰따옴표로 감싼 것은 공백이 있어도 한 낱말이다(<c>"Main Menu/Start"</c>).
+        /// </summary>
+        internal static List<string> SplitWords(string text)
+        {
+            var words = new List<string>();
+            var word = new StringBuilder();
+            bool quoted = false;
+
+            foreach (char ch in text ?? "")
+            {
+                if (ch == '"') { quoted = !quoted; continue; }
+
+                if (char.IsWhiteSpace(ch) && !quoted)
+                {
+                    if (word.Length > 0) { words.Add(word.ToString()); word.Clear(); }
+                    continue;
+                }
+
+                word.Append(ch);
+            }
+
+            if (word.Length > 0) words.Add(word.ToString());
+
+            return words;
+        }
+
+        // ── wait-until ─────────────────────────────────────────────────────────
+
+        /// <summary>기다리는 조건 — <c>log\t글자</c> 또는 <c>exists\t이름</c>. 빈 값이면 기다리지 않는다.</summary>
+        private static string Until
+        {
+            get => SessionState.GetString(UntilKey, string.Empty);
+            set => SessionState.SetString(UntilKey, value ?? string.Empty);
+        }
+
+        private static string UntilResult
+        {
+            get => SessionState.GetString(UntilResultKey, string.Empty);
+            set => SessionState.SetString(UntilResultKey, value ?? string.Empty);
+        }
+
+        private static double UntilNumber(string key) =>
+            double.TryParse(SessionState.GetString(key, "0"), NumberStyles.Float, CultureInfo.InvariantCulture, out double v) ? v : 0;
+
+        private static void SetUntilNumber(string key, double value) =>
+            SessionState.SetString(key, value.ToString(CultureInfo.InvariantCulture));
+
+        /// <summary>wait-until log &lt;글자&gt; [최대초] | wait-until exists &lt;이름·경로&gt; [최대초]</summary>
+        private static bool StartUntil(string argument, StringBuilder report)
+        {
+            var words = SplitWords(argument);
+            string kind = words.Count > 0 ? words[0] : "";
+
+            if ((kind != "log" && kind != "exists") || words.Count < 2)
+            {
+                report.AppendLine("!! 형식: wait-until log <글자> [최대초]  또는  wait-until exists <이름·경로> [최대초]  (공백이 있으면 큰따옴표로)");
+                return false;
+            }
+
+            double seconds = UntilDefault;
+            int end = words.Count;
+
+            if (words.Count > 2 && double.TryParse(words[^1], NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed))
+            {
+                if (double.IsNaN(parsed) || double.IsInfinity(parsed) || parsed <= 0)
+                {
+                    report.AppendLine($"!! 최대초가 이상합니다: {words[^1]}");
+                    return false;
+                }
+
+                seconds = Math.Min(parsed, UntilMax);
+                end--;
+            }
+
+            string what = string.Join(" ", words.Skip(1).Take(end - 1));
+            double now = EditorApplication.timeSinceStartup;
+
+            Until = kind + "\t" + what;
+            SessionState.SetBool(UntilHitKey, kind == "log" && ConsoleSoFarHas(what));
+            SessionState.SetBool(UntilInPlayKey, EditorApplication.isPlaying);
+            SetUntilNumber(UntilStartKey, now);
+            SetUntilNumber(UntilDeadlineKey, now + seconds);
+
+            if (kind == "exists" && !EditorApplication.isPlaying)
+                report.AppendLine("   (편집 모드입니다 — 열린 씬에서 찾습니다)");
+
+            return true;
+        }
+
+        /// <summary>
+        /// 이 구간에서 이미 나온 로그(앞 구간 응답 뒤로 쌓인 것)에 그 글자가 있는가. <c>play</c>·<c>call</c> 바로 뒤에
+        /// 기다리면 기다리기 전에 지나간 로그를 놓쳐 끝까지 헛기다린다.
+        /// </summary>
+        private static bool ConsoleSoFarHas(string text)
+        {
+            try { return File.Exists(ConsoleFile) && File.ReadAllText(ConsoleFile, Encoding.UTF8).Contains(text); }
+            catch (Exception) { return false; }
+        }
+
+        /// <summary>조건이 맞았거나 시간이 다 됐으면 결과를 남기고 true. 아니면 계속 기다린다.</summary>
+        private static bool UntilDone()
+        {
+            string until = Until;
+            int tab = until.IndexOf('\t');
+            string kind = tab < 0 ? until : until.Substring(0, tab);
+            string what = tab < 0 ? "" : until.Substring(tab + 1);
+
+            double now = EditorApplication.timeSinceStartup;
+            double took = now - UntilNumber(UntilStartKey);
+            bool met;
+
+            try
+            {
+                met = kind == "log"
+                    ? SessionState.GetBool(UntilHitKey, false)
+                    : BridgeTree.Find(what).Any(t => t != null && t.gameObject.activeInHierarchy);
+            }
+            catch (Exception e)
+            {
+                UntilResult = $"!! 조건을 확인하다 실패했습니다({e.GetType().Name}: {e.Message}) — 기다리지 않고 넘어갑니다.";
+                Until = string.Empty;
+                return true;
+            }
+
+            string label = kind == "log" ? $"로그 \"{what}\"" : $"오브젝트 {what}";
+
+            if (met) UntilResult = $"   {label} — {took:0.0}초 만에 맞았습니다.";
+            else if (SessionState.GetBool(UntilInPlayKey, false) && !EditorApplication.isPlaying)
+                UntilResult = $"!! {label} — 기다리는 사이 플레이가 끝나 {took:0}초 만에 그만뒀습니다. 이어지는 명령은 그대로 돕니다.";
+            else if (now >= UntilNumber(UntilDeadlineKey)) UntilResult = $"!! {label} — {took:0}초 기다렸지만 맞지 않았습니다. 이어지는 명령은 그대로 돕니다.";
+            else return false;
+
+            Until = string.Empty;
+            return true;
+        }
+
+        // ── timescale ──────────────────────────────────────────────────────────
+
+        private static void SetTimeScale(string argument, StringBuilder report)
+        {
+            if (!EditorApplication.isPlaying)
+            {
+                // 편집 모드에서 바꾸면 프로젝트 설정(TimeManager)에 그대로 남는다.
+                report.AppendLine("!! timescale 은 플레이 중에만 씁니다. play 먼저 넣으세요.");
+                return;
+            }
+
+            if (!PlayIsMine(out string why))
+            {
+                Refuse(report, why);
+                return;
+            }
+
+            if (!float.TryParse(argument.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float scale) ||
+                float.IsNaN(scale) || float.IsInfinity(scale) || scale < 0 || scale > TimeScaleMax)
+            {
+                report.AppendLine($"!! 형식: timescale <배율>  (0 ~ {TimeScaleMax}, 1 이 보통 속도)");
+                return;
+            }
+
+            if (SessionState.GetString(TimeScaleBeforeKey, string.Empty).Length == 0)
+                SessionState.SetString(TimeScaleBeforeKey, Time.timeScale.ToString(CultureInfo.InvariantCulture));
+
+            report.AppendLine($"   {Time.timeScale:0.##} → {scale:0.##} (플레이가 끝나면 되돌립니다. Time.timeScale 을 따르지 않는 시뮬레이션은 안 바뀝니다)");
+            Time.timeScale = scale;
+        }
+
+        private static void RestoreTimeScale()
+        {
+            string before = SessionState.GetString(TimeScaleBeforeKey, string.Empty);
+            if (before.Length == 0) return;
+
+            SessionState.EraseString(TimeScaleBeforeKey);
+
+            if (float.TryParse(before, NumberStyles.Float, CultureInfo.InvariantCulture, out float value) &&
+                !Mathf.Approximately(Time.timeScale, value))
+                Time.timeScale = value;
+        }
+
+        // ── shot 영역 ──────────────────────────────────────────────────────────
+
+        /// <summary>
+        /// 찍은 뒤 잘라 낼 그림과 영역(화면 픽셀, 왼쪽 아래 기준)·찍을 때의 화면 크기. 찍은 뒤 컴파일이 끼면 도메인
+        /// 리로드를 넘겨야 해서 SessionState 에 둔다.
+        /// </summary>
+        private static (string file, Rect area, int width, int height)? _crop
+        {
+            get
+            {
+                string[] v = SessionState.GetString(CropKey, string.Empty).Split('\t');
+                if (v.Length != 7) return null;
+
+                float F(int i) => float.Parse(v[i], CultureInfo.InvariantCulture);
+
+                try { return (v[0], new Rect(F(1), F(2), F(3), F(4)), (int)F(5), (int)F(6)); }
+                catch (FormatException) { return null; }
+            }
+            set
+            {
+                if (value == null) { SessionState.EraseString(CropKey); return; }
+
+                var (file, area, width, height) = value.Value;
+                SessionState.SetString(CropKey, string.Join("\t", file,
+                    area.x.ToString(CultureInfo.InvariantCulture), area.y.ToString(CultureInfo.InvariantCulture),
+                    area.width.ToString(CultureInfo.InvariantCulture), area.height.ToString(CultureInfo.InvariantCulture),
+                    width.ToString(CultureInfo.InvariantCulture), height.ToString(CultureInfo.InvariantCulture)));
+            }
+        }
+
+        private static bool ScreenArea(string target, StringBuilder report, out Rect area)
+        {
+            area = default;
+
+            var found = BridgeTree.Find(target).Where(t => t is RectTransform && t.gameObject.activeInHierarchy).ToList();
+
+            if (found.Count == 0)
+            {
+                report.AppendLine($"!! 켜진 UI 를 찾지 못했습니다: {target} (shot 영역은 UI 만 됩니다)");
+                return false;
+            }
+
+            if (found.Count > 1)
+            {
+                report.AppendLine($"!! {found.Count}개가 맞습니다 — 경로를 더 붙이세요: " +
+                                  string.Join(" / ", found.Take(5).Select(BridgeTree.PathOf)));
+                return false;
+            }
+
+            var rt = (RectTransform)found[0];
+
+            // 같은 구간에서 막 연 창은 아직 배치 계산 전이다 — 그림은 프레임 끝(계산 뒤)에 찍히므로 영역도 계산 뒤에 잰다.
+            Canvas.ForceUpdateCanvases();
+
+            Canvas canvas = rt.GetComponentInParent<Canvas>();
+            Camera cam = null;
+
+            // 카메라를 비워 둔 카메라·월드 캔버스는 유니티가 주 카메라로 그린다(BridgeScreen 의 화면 계산과 같은 기준).
+            if (canvas != null && canvas.rootCanvas.renderMode != RenderMode.ScreenSpaceOverlay)
+                cam = canvas.rootCanvas.worldCamera != null ? canvas.rootCanvas.worldCamera : Camera.main;
+
+            var corners = new Vector3[4];
+            rt.GetWorldCorners(corners);
+
+            var points = corners.Select(c => RectTransformUtility.WorldToScreenPoint(cam, c)).ToArray();
+            float xMin = points.Min(p => p.x), xMax = points.Max(p => p.x);
+            float yMin = points.Min(p => p.y), yMax = points.Max(p => p.y);
+
+            xMin = Mathf.Max(0, xMin); yMin = Mathf.Max(0, yMin);
+            xMax = Mathf.Min(Screen.width, xMax); yMax = Mathf.Min(Screen.height, yMax);
+
+            if (float.IsNaN(xMin + xMax + yMin + yMax) || xMax - xMin < 1 || yMax - yMin < 1)
+            {
+                report.AppendLine($"!! {BridgeTree.PathOf(rt)} 이 화면 밖이거나 크기가 없습니다.");
+                return false;
+            }
+
+            area = Rect.MinMaxRect(xMin, yMin, xMax, yMax);
+            return true;
+        }
+
+        private static void Crop(StringBuilder report)
+        {
+            var (file, area, width, height) = _crop.Value;
+
+            if (!File.Exists(file))
+            {
+                report.AppendLine($"!! {file} 이 아직 안 생겨 자르지 못했습니다 — 통째 그림도 없습니다.");
+                return;
+            }
+
+            var source = new Texture2D(2, 2);
+
+            try
+            {
+                if (!source.LoadImage(File.ReadAllBytes(file)))
+                {
+                    report.AppendLine($"!! {file} 을 읽지 못해 자르지 못했습니다.");
+                    return;
+                }
+
+                // 그림 크기가 찍을 때 화면 크기와 다를 수 있다(고해상도 화면 등) — 비율로 맞춘다.
+                float sx = (float)source.width / width, sy = (float)source.height / height;
+                int x = Mathf.Clamp(Mathf.FloorToInt(area.xMin * sx), 0, source.width - 1);
+                int y = Mathf.Clamp(Mathf.FloorToInt(area.yMin * sy), 0, source.height - 1);
+                int w = Mathf.Clamp(Mathf.CeilToInt(area.xMax * sx), x + 1, source.width) - x;
+                int h = Mathf.Clamp(Mathf.CeilToInt(area.yMax * sy), y + 1, source.height) - y;
+
+                var cut = new Texture2D(w, h, TextureFormat.RGBA32, false);
+
+                try
+                {
+                    cut.SetPixels(source.GetPixels(x, y, w, h));
+                    cut.Apply();
+                    File.WriteAllBytes(file, cut.EncodeToPNG());
+                }
+                finally { UnityEngine.Object.DestroyImmediate(cut); }
+
+                report.AppendLine($"   {file} 를 {w}x{h} 로 잘랐습니다(화면 {source.width}x{source.height} 중 왼쪽 위 ({x}, {source.height - y - h})).");
+            }
+            finally { UnityEngine.Object.DestroyImmediate(source); }
+        }
+
         /// <summary>컴파일 때문에 브릿지가 플레이를 멈췄다 — 다음 구간 머리에서 알리고 플레이 구간을 건너뛴다.</summary>
         private static bool PlayCut
         {
@@ -652,6 +982,19 @@ namespace UnityTools.Editor
             var report = new StringBuilder();
 
             report.AppendLine((append ? "# 이어서" : "# 실행") + Label() + " " + Stamp());
+
+            if (UntilResult.Length > 0)
+            {
+                report.AppendLine(UntilResult);
+                UntilResult = string.Empty;
+            }
+
+            if (_crop != null)
+            {
+                try { Crop(report); }
+                catch (Exception e) { report.AppendLine("!! 그림을 자르지 못했습니다: " + e.Message); }
+                finally { _crop = null; }
+            }
 
             if (PlayCut)
             {
@@ -1068,6 +1411,13 @@ namespace UnityTools.Editor
                     WaitUntil = EditorApplication.timeSinceStartup + ParseSeconds(argument);
                     return true;
 
+                case "wait-until":
+                    return StartUntil(argument, report);
+
+                case "timescale":
+                    SetTimeScale(argument, report);
+                    return false;
+
                 case "shot":
                     return Shot(argument, report);
 
@@ -1140,14 +1490,29 @@ namespace UnityTools.Editor
 
             Directory.CreateDirectory(ShotRoot);
 
+            // shot <이름> <UI 이름·경로> — 그 UI 영역만 남긴다. 영역은 지금(찍는 순간) 잰다.
+            var words = SplitWords(name ?? "");
+            Rect? area = null;
+
+            if (words.Count > 1)
+            {
+                string target = string.Join(" ", words.Skip(1));
+
+                if (!ScreenArea(target, report, out Rect rect)) return false;
+
+                area = rect;
+            }
+
             // 이름에 경로(../)가 섞여도 PlayCapture 밖의 그림을 지우지 않게 이름만 쓴다.
-            string safe = Path.GetFileName(name ?? "");
+            string safe = Path.GetFileName(words.Count > 0 ? words[0] : "");
             string file = $"{ShotRoot}/{(string.IsNullOrEmpty(safe) ? "shot" : safe)}.png";
 
             if (File.Exists(file)) File.Delete(file);
 
             ScreenCapture.CaptureScreenshot(file);
             report.AppendLine("   " + file);
+
+            if (area != null) _crop = (file, area.Value, Screen.width, Screen.height);
 
             WaitUntil = EditorApplication.timeSinceStartup + 1.5;
 
@@ -1256,6 +1621,16 @@ namespace UnityTools.Editor
         private static void Collect(string condition, string stackTrace, LogType type)
         {
             if (!Enabled || !BatchActive) return;
+
+            // 콘솔 파일 한도와 상관없이 본다 — 한도에 걸려 기다리던 줄을 놓치면 안 된다.
+            try
+            {
+                string until = Until;
+
+                if (until.StartsWith("log\t") && condition != null && condition.Contains(until.Substring(4)))
+                    SessionState.SetBool(UntilHitKey, true);
+            }
+            catch (Exception) { }
 
             try
             {
