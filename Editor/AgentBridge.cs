@@ -114,6 +114,9 @@ namespace UnityTools.Editor
         // 밀린다. 그동안 isCompiling 이 켜진 채라 브릿지가 아무것도 못 해 15분 넘게 멈췄다(2026-12-03 DefenceR).
         // 설정 값으로 가르지 않고 지켜본다 — 「바로 컴파일하고 계속 플레이」면 이 안에 끝나므로 끊지 않는다.
         private const double CompileInPlayGrace = 10;
+
+        // compile-cut <초> 로 이 배치만 줄인 값(시험용). 0 이면 위 기본값.
+        private const string CompileCutKey = "UnityTools.AgentBridge.CompileCut";
         private static double _compileInPlaySince;
 
         // 컴파일을 부탁한 뒤 유니티가 실제로 시작하기까지 걸리는 시간을 봐 준다. 이만큼은 "안 걸렸다"고
@@ -480,6 +483,7 @@ namespace UnityTools.Editor
             Until = string.Empty;
             UntilResult = string.Empty;
             _crop = null;
+            SessionState.EraseFloat(CompileCutKey);
 
             // 미뤄 둔 명령을 버리면 그 명령이 켜 둔 컴파일 감시와 콘솔 수집도 같이 버려야 한다.
             ClearWatch();
@@ -601,6 +605,7 @@ namespace UnityTools.Editor
                 _refused = false;
                 UntilResult = string.Empty;
                 _crop = null;
+                SessionState.EraseFloat(CompileCutKey);
 
                 // 이제부터 이 배치가 끝날 때까지 콘솔을 받는다. 앞 배치가 남긴 것은 버린다.
                 BatchActive = true;
@@ -639,7 +644,8 @@ namespace UnityTools.Editor
                 return;
             }
 
-            if (now - _compileInPlaySince < CompileInPlayGrace) return;
+            float cut = SessionState.GetFloat(CompileCutKey, 0);
+            if (now - _compileInPlaySince < (cut > 0 ? cut : CompileInPlayGrace)) return;
 
             _compileInPlaySince = 0;
             PlayCut = true;
@@ -1416,6 +1422,19 @@ namespace UnityTools.Editor
 
                 case "timescale":
                     SetTimeScale(argument, report);
+                    return false;
+
+                case "compile-cut":
+                    // 「컴파일이 플레이 끝을 기다리면 끊기」를 시험할 때 기본 10초를 줄인다. 이 배치에만 걸린다.
+                    if (!float.TryParse(argument.Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float cutAfter) ||
+                        float.IsNaN(cutAfter) || float.IsInfinity(cutAfter) || cutAfter < 0.5f || cutAfter > CompileInPlayGrace)
+                    {
+                        report.AppendLine($"!! 형식: compile-cut <초>  (0.5 ~ {CompileInPlayGrace})");
+                        return false;
+                    }
+
+                    SessionState.SetFloat(CompileCutKey, cutAfter);
+                    report.AppendLine($"   이 배치에서는 컴파일이 플레이 끝을 {cutAfter:0.#}초 기다리면 끊습니다.");
                     return false;
 
                 case "shot":
