@@ -495,6 +495,20 @@ DefenceR 에서 옮겨 올 때 **10개는 남겨야 했다.** 다시 조사하�
 `HeroLevelRow` 의 묘비와 촛불이 흰 네모가 되고 자물쇠는 사라졌다. **그림 자체를 공용으로
 올릴 수 있는가**로 판단한다.
 
+### 월드 그림 부품 — `SpriteShadow` · `SpriteSwitch` · `LocSpriteRenderer`
+
+UI 부품과 같은 일을 월드 그림(SpriteRenderer)에 한다. 프리팹은 `Runtime/UI/Prefabs/World/` 에 있고, 그림은
+비워 뒀다(쓰는 쪽에서 꽂는다).
+
+| 부품 | 하는 일 | UI 쪽 짝 |
+|---|---|---|
+| `SpriteShadow` (`Sprite_Shadow`) | 판(`Image`)의 그림·크기·9분할·뒤집기·그리는 순서를 그림자(`Shadow`)가 따라 한다. 거리는 월드 픽셀(100 = 1). 판을 코드로 바꿨으면 `Apply()` | `ShadowUI` — 기본 거리·색을 같은 값으로 쓴다 |
+| `SpriteSwitch` (`Sprite_Switch`) | `SetState(bool)` 로 그림 두 장 중 하나를 보인다 | `ImageSwitchUI` |
+| `LocSpriteRenderer` | 언어를 바꾸면 그 언어 그림으로 바뀐다. 목록에 없는 언어는 원래 그림 | `ImageUI` 의 `Language Sprites` |
+
+`SpriteSwitch`·`LocSpriteRenderer` 가 그림을 바꾸면, 그 판을 그리는 `SpriteShadow` 도 따라 바뀐다. 둘을 한 판에 같이
+붙이지 않는다 — 둘 다 그림을 정해 나중에 돈 쪽이 이긴다.
+
 ### UI 아웃라인 — `UI/Outline` 셰이더 + `OutlineWidthModifier`
 
 사각형이 아닌 실루엣(아치·별 모양 등)에도 **두께가 고른** UI 테두리.

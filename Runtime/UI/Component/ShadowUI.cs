@@ -19,8 +19,9 @@ namespace UnityTools.UI
         public float nativeSizeMultiplier = 0f;
 
         [Header("Shadow")]
-        public Vector2 shadowOffset = new(0f, -5f);
-        public Color shadowColor = new(0f, 0f, 0f, 0.5f);
+        // 월드 그림자(SpriteShadow)와 기본값을 한 곳에서 같이 쓴다 — 두 곳에 적으면 한쪽만 바뀐다.
+        public Vector2 shadowOffset = World.SpriteShadow.DefaultOffset;
+        public Color shadowColor = World.SpriteShadow.DefaultColor;
 
         // 그림자 기능 자체를 껐다 켰다 하는 스위치 — 코드에서 명시적으로 켜고 끌 수 있게 한다
         // (OutlineUI.outlineEnabled와 같은 방식, 2026-08-31 사용자 요청).
