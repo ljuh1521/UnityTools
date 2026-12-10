@@ -506,6 +506,11 @@ UI 부품과 같은 일을 월드 그림(SpriteRenderer)에 한다. 프리팹은
 | `SpriteSwitch` (`Sprite_Switch`) | `SetState(bool)` 로 그림 두 장 중 하나를 보인다 | `ImageSwitchUI` |
 | `LocSpriteRenderer` | 언어를 바꾸면 그 언어 그림으로 바뀐다. 목록에 없는 언어는 원래 그림 | `ImageUI` 의 `Language Sprites` |
 
+**프로젝트에 있던 `SpriteShadow`(같은 guid)를 이걸로 갈아탈 때** — 프로젝트 쪽 `SpriteShadow.cs`(+`.meta`)를 지우고
+패키지를 받은 뒤에도 프리팹에 「없는 스크립트」로 남을 수 있다. `refresh`·`recompile` 로는 안 풀리고, 패키지 파일을 한 번
+강제로 다시 읽히면 이어진다: `AssetDatabase.ImportAsset("Packages/com.ljuh.unitytools/Runtime/UI/World/SpriteShadow.cs",
+ImportAssetOptions.ForceUpdate)`.
+
 `SpriteSwitch`·`LocSpriteRenderer` 가 그림을 바꾸면, 그 판을 그리는 `SpriteShadow` 도 따라 바뀐다. 둘을 한 판에 같이
 붙이지 않는다 — 둘 다 그림을 정해 나중에 돈 쪽이 이긴다.
 
