@@ -358,6 +358,48 @@ public static void Validate() { ... }
 전부 통과하고 있었다. 우연히 발견했지 잡아낸 게 아니다 — **사람이 기억해야만 발동하는 규칙은
 안 지켜지므로** 검사로 만들어 뒀다.
 
+### 부품 그림 덮어쓰기 검사 — `OwnedImageDriftValidator`
+
+UI 부품(`ButtonUI`·`OutlineUI` 등)의 안쪽 그림에 값을 직접 넣은 자리를 찾는다. 부품은 다시 그릴 때 안쪽 그림의
+스프라이트·모서리 배율·색을 자기 칸(`targetSprite`·`unitMultiplier`·`imageColor`)으로 다시 넣는다. 그래서 미리보기에서는
+맞아 보이다가 플레이 중 버튼 상태가 바뀌는 순간 되돌아간다. 검사 모음과 함께 돌고, 프리팹은 바꾸지 않는다. 씬은 보지 않는다.
+
+이미 있는 자리를 두고 새로 생긴 자리만 보려면 기준선을 한 번 만든다.
+
+```
+call UnityTools.Editor.OwnedImageDriftValidator.CreateBaseline
+```
+
+고쳐서 더는 안 걸리는 자리는 `PruneBaseline` 으로 목록에서 지운다. 훑을 폴더(기본 `Assets`)와 기준선 파일
+(기본 `ProjectSettings/OwnedImageDrift.txt`)은 프로젝트의 에디터 코드에서 바꾼다.
+
+```csharp
+[InitializeOnLoadMethod]
+private static void SetUp()
+{
+    OwnedImageDriftValidator.Folders = new[] { "Assets/Prefabs" };
+    OwnedImageDriftValidator.BaselinePath = "Assets/Editor/OwnedImageDrift.txt";
+}
+```
+
+### 렉 조사 — `ProfileTop`
+
+유니티 성능 측정기로 녹화한 프레임을 훑어, 게임 루프 안에서 시간을 많이 쓴 항목 순위와 메모리 할당(GC.Alloc)을 부른
+곳을 콘솔에 찍는다. 플레이 중에 부른다.
+
+```
+play
+call UnityTools.Editor.ProfileTop.Begin
+wait 10
+call UnityTools.Editor.ProfileTop.Report 30
+stop
+```
+
+- 측정기가 남겨 두는 최근 프레임만 센다. 결과 첫 줄에 몇 프레임을 봤는지 나온다.
+- 스크립트는 Update 단위로만 보인다. 함수까지 보려면 `ProfileTop.Deep on` 을 부르고 플레이를 다시 시작한다.
+  매우 느려지므로 끝나면 `Deep off` 로 끈다.
+- 코드에서 숫자로 받으려면 `Report` 대신 `ProfileTop.Collect()` 를 부른다.
+
 ### 프리팹 인스턴스 진단 — `PrefabInstanceInfo`
 
 지금 만지는 오브젝트가 **중첩 프리팹 인스턴스**인지, 원본이 어디인지 알려준다.
