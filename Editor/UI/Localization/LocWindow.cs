@@ -274,8 +274,8 @@ namespace UnityTools.Editor.Localization
         {
             if (language.code == _settings.sourceLanguage || language.code == _settings.fallbackLanguage)
             {
-                EditorUtility.DisplayDialog("언어 빼기",
-                    $"{language.code} 는 원문 언어나 대신 쓸 언어라 뺄 수 없습니다. 위에서 다른 언어로 바꾼 뒤 빼세요.", "확인");
+                string role = language.code == _settings.sourceLanguage ? "원문 언어" : "대신 쓸 언어";
+                ShowNotification(new GUIContent($"{role}는 뺄 수 없습니다"));
                 return;
             }
 
